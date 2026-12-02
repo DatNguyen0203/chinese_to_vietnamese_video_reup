@@ -317,11 +317,14 @@ python -m spike.add_account --platform instagram --handle myig --external-id IG_
 
 ### TikTok
 
+Full step-by-step guide (developer app, domain verification, OAuth, audit):
+[Setting up TikTok for programmatic upload](#setting-up-tiktok-for-programmatic-upload).
+
 ```bash
 python -m spike.tiktok_auth --authorize          # open the URL, approve, copy redirect URL
 python -m spike.tiktok_auth --code "<url>" --handle mytiktok
 python -m spike.tiktok_auth --check --handle mytiktok
-# REUP_TIKTOK_MODE=direct (audited app) | inbox (draft to the creator's inbox)
+# REUP_TIKTOK_MODE=inbox (draft to the creator's inbox, no audit) | direct (audited app)
 ```
 
 ### Facebook Reels (Page only)
@@ -383,6 +386,150 @@ python -m spike.publish_now --platform youtube --handle mychannel \
 python -m spike.publish_now --platform facebook --handle "Sản Phẩm Thú Vị" \
     --video data/out/video_5_fb.mp4 --title "Mẹo hay" --caption "..." --hashtags "#reels"
 ```
+
+---
+
+## Setting up TikTok for programmatic upload
+
+TikTok's Content Posting API has two posting modes, and the choice drives how
+much setup you need:
+
+| | Draft / Inbox (`video.upload`) | Direct Post (`video.publish`) |
+|---|---|---|
+| Where the video lands | TikTok app **Inbox / Drafts** (you tap Post manually) | Public feed automatically |
+| Audit required? | ❌ No — works immediately in Sandbox | ✅ Yes (UX + domain audit, ~1–3 weeks) |
+| Visibility before audit | n/a | forced `SELF_ONLY` (private) |
+| `REUP_TIKTOK_MODE` | `inbox` | `direct` |
+
+Recommendation: start with `inbox` (zero audit), then submit for audit when you
+want hands-free public posting.
+
+### Step 1 — Host Terms & Privacy Policy (domain verification)
+
+TikTok requires a Terms of Service URL, Privacy Policy URL, and Web/Desktop URL,
+all on a domain you can **verify**. Free subdomains (Notion `*.notion.site`, raw
+GitHub gists `gist.githubusercontent.com`, free policy generators) fail "domain
+ownership verification" because you can't upload a verification file to their
+root.
+
+Use **GitHub Pages** on your `username.github.io` domain:
+
+1. Create a **public** repo (e.g. `terms`) with an `index.html` containing both
+   policies (or separate `Terms-of-Service.md` / `Privacy-Policy.md` files).
+2. **Settings → Pages →** deploy from branch `main` → site goes live at
+   `https://<username>.github.io/terms/`.
+3. In the TikTok Developer Portal, click **Verify URL properties** → select
+   **URL prefix** → enter `https://<username>.github.io/terms/` → download the
+   `tiktok-developers-site-verification.txt` file → commit it to the repo root →
+   click **Verify**.
+4. Paste `https://<username>.github.io/terms/` into the Terms of Service,
+   Privacy Policy, and Web/Desktop URL fields.
+
+The same verified URL can double as your OAuth redirect URI (Step 3).
+
+### Step 2 — Create the app and get credentials
+
+1. https://developers.tiktok.com → **Manage apps** → **Create app**.
+2. Fill in the legal URLs from Step 1.
+3. Open **App credentials** and copy the **Client Key** and **Client Secret**.
+
+### Step 3 — Add products, scopes, and the redirect URI
+
+1. **Products → Add products** → add both:
+   - **Login Kit** (mandatory prerequisite)
+   - **Content Posting API**
+2. **Scopes → Add scopes** → add:
+   - `video.upload` — Draft/Inbox (works pre-audit)
+   - `video.publish` — Direct Post (requires audit)
+   - `user.info.basic` — creator info (used by the auth helper + direct post)
+3. Under **Login Kit → Redirect URIs**, add your redirect URI. It must **exactly
+   match** `REUP_TIKTOK_REDIRECT_URI` — trailing slash included (e.g.
+   `https://<username>.github.io/terms/`).
+
+> If `video.upload` / `video.publish` don't appear in the scopes modal, save the
+> Content Posting API product first (clear the "unsaved changes" banner), or add
+> the Login Kit redirect URI — TikTok only unlocks the posting scopes once the
+> products are actually saved.
+
+### Step 4 — Sandbox vs Production
+
+- **Sandbox**: instant, no audit. Your developer account (Org owner) is already
+  authorized as a test account, so you can authorize your own TikTok account
+  right away.
+- **Production**: requires a passed audit for `video.publish`; without it Direct
+  Post is forced to `SELF_ONLY`.
+
+The mode toggle sits at the top of the portal. (Heads-up: on a monochrome /
+grayscale monitor the red "Sandbox" banner is invisible and it's easy to
+configure Production by accident.)
+
+### Step 5 — Point this system at the app
+
+In `.env`:
+
+```bash
+REUP_TIKTOK_CLIENT_KEY=...
+REUP_TIKTOK_CLIENT_SECRET=...
+REUP_TIKTOK_REDIRECT_URI=https://<username>.github.io/terms/   # exact match incl trailing slash
+REUP_TIKTOK_MODE=inbox         # inbox (pre-audit) | direct (post-audit)
+REUP_TIKTOK_PRIVACY=SELF_ONLY  # SELF_ONLY pre-audit; PUBLIC_TO_EVERYONE post-audit
+```
+
+### Step 6 — Authorize and store the account
+
+```bash
+python -m spike.tiktok_auth --authorize            # prints the login URL
+# open it, log in as the target TikTok account, approve
+python -m spike.tiktok_auth --code "<full redirect url>" --handle mytiktok
+python -m spike.tiktok_auth --check --handle mytiktok
+```
+
+The helper builds
+
+```
+https://www.tiktok.com/v2/auth/authorize/?client_key=…&scope=user.info.basic,video.publish,video.upload&response_type=code&redirect_uri=…&state=…
+```
+
+exchanges the `code` at `https://open.tiktokapis.com/v2/oauth/token/`, and stores
+the encrypted access + refresh tokens on a `DestinationAccount`
+(`platform=tiktok`). The redirect URI does **not** need a running server — you
+just copy the `code` parameter out of the address bar after TikTok bounces back.
+
+Token lifetimes: access tokens last ~2 hours; refresh tokens ~180 days and
+**rotate on every use** (persisted automatically in `app/tokens.py`). `--check`
+verifies the stored token and prints the authorized identity.
+
+### What the publisher does (under the hood)
+
+`app/publish/tiktok.py`:
+
+1. `POST /v2/post/publish/inbox/video/init/` (inbox) or
+   `/v2/post/publish/video/init/` (direct)
+2. PUT the file to the returned `upload_url` in **5 MiB chunks** with
+   `Content-Range`
+3. poll `POST /v2/post/publish/status/fetch/` until `PUBLISH_COMPLETE` /
+   `SEND_TO_USER_INBOX`
+
+Direct Post also sends `post_info` (title/caption/hashtags, `privacy_level`,
+comment/duet/stitch and brand-content toggles); inbox mode sends only
+`source_info` — the video lands in the app's Inbox for you to finish manually.
+
+### Passing the audit for Direct Post (`video.publish`)
+
+To publish publicly with no manual steps, TikTok's human review requires your
+app's UX to:
+
+- show the logged-in creator's nickname/avatar before posting
+- offer a **non-defaulted privacy selector** from
+  `/v2/post/publish/creator_info/query/` (never hardcode `PUBLIC_TO_EVERYONE`)
+- expose toggles for comments, duets, stitches, and brand-content disclosure
+- require explicit consent (music-usage confirmation) before posting
+- poll `/v2/post/publish/status/fetch/` and show the result to the user
+
+Submission: describe how each scope is used, upload a <50 MB screen recording of
+the full flow, and **frame the app as a creator / SaaS tool** — submissions
+described as a personal or internal script are auto-rejected. Review typically
+takes 1–3 weeks.
 
 ---
 
@@ -614,5 +761,8 @@ network calls. There is no linter/formatter/typechecker configured in this repo.
 | `--at` in the past exits immediately | Intended. Use a future time, or omit `--at` to publish now. |
 | Push/publish nothing happened | Likely dry-run (no token stored). Check `POST /api/accounts` for `has_token`; output lands in `data/out/<platform>/`. |
 | Google OAuth `403 access_denied` | Add the account as a tester (see YouTube notes). |
+| TikTok OAuth `client_key` / `unauthorized_client` | Usually a Sandbox/Production mismatch (you configured the wrong mode), a redirect-URI mismatch (must match `REUP_TIKTOK_REDIRECT_URI` exactly, incl. trailing slash), or the scope isn't enabled under Content Posting API. See [Setting up TikTok](#setting-up-tiktok-for-programmatic-upload). |
+| TikTok `init failed` / `upload chunk … failed` | Transient network errors are retried automatically; a persistent failure is usually an expired token — re-run `spike.tiktok_auth --authorize` + `--code` + `--check`. |
+| TikTok posts land `SELF_ONLY`/private | Expected for unaudited apps in Direct Post mode. Use `REUP_TIKTOK_MODE=inbox` (drafts) or pass the audit for `PUBLIC_TO_EVERYONE`. |
 
 For API reference, hit `http://localhost:8000/docs` (FastAPI auto-generated).
