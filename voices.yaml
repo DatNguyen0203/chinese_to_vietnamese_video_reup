@@ -1,0 +1,24 @@
+# Narration voice presets. Assign one per destination account so the dashboard
+# can compare performance by voice. `voice` values must be exact IDs/names from
+# GET {REUP_VIENEU_URL}/v1/voices (the VieNeu server rejects unknown voices).
+presets:
+  male_soft_sell:
+    provider: vieneu
+    voice: Adam bựa          # Nam · Bắc · tự nhiên
+    speed: 1.0
+    pitch: 0.0
+  female_energetic:
+    provider: vieneu
+    voice: Mai Anh           # Nữ · Bắc · tin tức
+    speed: 1.08
+    pitch: 0.0
+  male_deep:
+    provider: vieneu
+    voice: Thiện Minh        # Nam · Bắc · kể chuyện
+    speed: 0.97
+    pitch: 0.0
+  female_calm:
+    provider: vieneu
+    voice: Ngọc Huyền        # Nữ · Bắc · tự nhiên
+    speed: 0.95
+    pitch: 0.0

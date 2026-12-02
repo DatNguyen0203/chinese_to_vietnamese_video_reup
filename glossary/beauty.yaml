@@ -1,0 +1,10 @@
+# Per-niche glossary: Chinese term -> Vietnamese term.
+# Injected into the translation prompt so brand/product names stay correct even
+# when ASR mangles them. Create one file per niche: glossary/<niche>.yaml
+name: beauty
+terms:
+  "面膜": "mặt nạ"
+  "面霜": "kem dưỡng"
+  "精华": "tinh chất"
+  "抖音": "Douyin"
+  "直播间": "livestream"

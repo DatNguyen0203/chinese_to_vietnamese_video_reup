@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+data/
+cookies/*.txt
+!cookies/.gitkeep
+fonts/*.ttf
+fonts/*.otf
+.pytest_cache/
+*.log
