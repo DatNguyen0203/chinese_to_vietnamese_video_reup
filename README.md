@@ -31,18 +31,126 @@ QUEUED → DOWNLOADED → TRANSCRIBED → TRANSLATED → DUBBED → EDITED → P
 
 ---
 
-## Prerequisites
+## Dependencies
 
-- **Python 3.11** (the Dockerfile builds from `python:3.11-slim`)
-- **FFmpeg built with libass** (required for subtitle burn-in — see
-  [Fonts & FFmpeg](#fonts--ffmpeg))
-- **DeepSeek API key** (translation). Sign up at https://platform.deepseek.com.
-- **A running VieNeu TTS server** (`REUP_VIENEU_URL`), reused from
-  `mrai_video_mixer_tool`. The `dub` stage fails without it.
-- Douyin **cookies** for reliable downloads (optional but strongly recommended).
+### System / toolchain (local)
+
+| Dependency | Used for | Required? |
+|---|---|---|
+| **Python 3.11** | runtime (Dockerfile uses `python:3.11-slim`) | ✅ always |
+| **FFmpeg + libass** (+ `ffprobe`) | audio replace, subtitle burn-in, 9:16 render, duration probing | ✅ for `edit`/QC — see [Fonts & FFmpeg](#fonts--ffmpeg) |
+| **Vietnamese-capable font** (e.g. Noto Sans) in `fonts/` | rendering subtitles without tofu | ✅ for burn-in |
+| `funasr` (pip, optional) | `paraformer` / `sensevoice` ASR backends | ⚪ only if you switch ASR backend |
+
+### Python packages
+
+Installed from `requirements.txt`: `fastapi`, `uvicorn`, `sqlalchemy`, `httpx`,
+`pydantic`, `python-dotenv`, `yt-dlp`, `faster-whisper`, `openai` (DeepSeek is
+OpenAI-compatible), `cryptography` (token encryption), `pytest` (dev).
+
+### External services
+
+| Service | Used for | Required? |
+|---|---|---|
+| **DeepSeek API** (`DEEPSEEK_API_KEY`) | translation, segmentation, captions/copywriting | ✅ to run a video |
+| **VieNeu TTS server** (`REUP_VIENEU_URL`) | Vietnamese text-to-speech for the dub | ✅ to run a video (self-host, see below) |
+| **Douyin** (source site) | the content itself, via `yt-dlp` + iesdouyin fallback | ✅ (cookies help avoid anti-bot blocks) |
+| **TikTok** Content Posting API + Login Kit | TikTok uploads | ⚪ only for real publishing |
+| **Facebook Graph API** (Pages + `video_reels`) | Facebook Reels uploads | ⚪ only for real publishing |
+| **Instagram Graph API** + a public media host (`REUP_PUBLIC_MEDIA_BASE`) | Instagram Reels — Meta cURLs the video from a public URL | ⚪ only for real publishing |
+| **YouTube Data API v3** + Google OAuth | YouTube Shorts uploads | ⚪ only for real publishing |
+| **Telegram Bot API** | quarantine/error alerts | ⚪ optional |
+
+Without publishing tokens the pipeline still works — it writes the finished MP4
+and a manifest to `data/out/<platform>/` (dry-run) for manual posting.
+
+### Runtime model downloads
+
+- **faster-whisper model** (`large-v3` by default) — pulled to the local cache on
+  the first ASR run; later runs are instant.
+
+### Secrets / credentials (stored locally, not services)
+
+- `.env` — API keys, URLs, and tokens (source of truth; copied from `.env.example`)
+- `REUP_TOKEN_KEY` — Fernet key that encrypts platform OAuth tokens at rest in SQLite
+- **Douyin cookies** — `cookies/douyin.txt` or a browser profile (`REUP_COOKIES_FROM_BROWSER`)
+- **Platform OAuth tokens** (TikTok/FB/IG/YouTube) — stored encrypted in `data/db/reup.db`
 
 > Agents: `AGENTS.md` records repo-specific gotchas (entry points, no-linter,
 > DB migrations, dry-run publishing). Read it before making changes.
+
+---
+
+## Setting up the VieNeu TTS server (self-hosted)
+
+The `dub` stage uses **VieNeu-TTS**, an open-source (Apache-2.0) on-device
+Vietnamese TTS with an OpenAI-compatible server. This repo reuses the same
+server as `mrai_video_mixer_tool`; the preset voice names in `voices.yaml`
+(`Adam bựa`, `Mai Anh`, `Thiện Minh`, `Ngọc Huyền`, …) are VieNeu-TTS **v3 Turbo**
+preset voices.
+
+- Repo: https://github.com/pnnbao97/VieNeu-TTS
+- Model: https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo (v3 Turbo is the
+  current open release; v4 is proprietary/cloud only)
+
+The server exposes `POST /v1/audio/speech`, `GET /v1/voices`, `GET /v1/models`,
+and `GET /health` — exactly what `app/tts/vieneu.py` calls.
+
+### Option A — from source with `uv` (CPU / macOS, torch-free)
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh      # install uv (Linux/macOS)
+git clone https://github.com/pnnbao97/VieNeu-TTS.git
+cd VieNeu-TTS
+
+uv sync                                              # CPU / macOS minimal (ONNX Runtime, no torch)
+# uv sync --extra cuda                               # NVIDIA GPU instead (~50x faster)
+
+uv run python -m apps.openai_speech                  # starts the OpenAI-compatible server on :8000
+```
+
+### Option B — Docker
+
+```bash
+git clone https://github.com/pnnbao97/VieNeu-TTS.git
+cd VieNeu-TTS
+docker compose -f docker/docker-compose.yml --profile api-cpu up    # CPU (torch-free)
+# docker compose -f docker/docker-compose.yml --profile api-gpu up  # NVIDIA GPU
+```
+
+### Point this repo at the server
+
+In `.env`:
+
+```bash
+REUP_VIENEU_URL=http://localhost:8000    # or your server's host/LAN IP
+REUP_VIENEU_API_KEY=                     # leave empty if the server has no auth
+REUP_VIENEU_MODEL=vieneu-v3-turbo        # the v3 Turbo model id
+```
+
+⚠️ **Port conflict:** VieNeu's server listens on **8000** by default — the same
+default as this repo's API (`REUP_PORT=8000`). Run them on different hosts, or
+change one port (e.g. set `REUP_PORT=8001` here, or start VieNeu on another
+port and point `REUP_VIENEU_URL` at it).
+
+### Verify voices
+
+`voices.yaml` voice values must exactly match the server's voice list:
+
+```bash
+curl -s http://localhost:8000/v1/voices
+```
+
+### Hardware notes
+
+- **CPU** (torch-free, ONNX): RTF ≈ 0.5 (≈2× real-time) with fp32; `int8` is
+  ~1.6× faster but needs AVX-VNNI.
+- **GPU** (RTX 3060): RTF ≈ 0.02 batched, 16 concurrent streams.
+- Prefer a GPU for bulk dubbing; a modern CPU is fine for a pilot.
+
+If you'd rather not self-host, the hosted **VieNeu Cloud API**
+(`https://api.vieneu.io`, OpenAI-compatible) works too — just point
+`REUP_VIENEU_URL` and `REUP_VIENEU_API_KEY` at it.
 
 ---
 
